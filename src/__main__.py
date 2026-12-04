@@ -4,6 +4,7 @@ import asyncio
 import logging
 import sys
 
+from .commands import Commands
 from .config import load_node
 from .election import Election
 from .history import HistoryStore
@@ -20,22 +21,28 @@ async def run(node: Node, history: HistoryStore) -> None:
     transport = Transport(node)
     election = Election(node)
     replication = Replication(node, history=history)
+    commands = Commands(node, transport, election)
 
     election.register()
     replication.register()
     replication.restore()
     await transport.start()
     await election.start()
-    log.info("started; type a message and press Enter")
+    log.info("started; type a message and press Enter, or /help for commands")
 
     loop = asyncio.get_running_loop()
-    while True:
+    while not commands.quit_requested:
         line = await loop.run_in_executor(None, sys.stdin.readline)
         if not line:            # EOF (Ctrl-D)
             break
-        erase_typed_line()      # it is printed again once the leader has numbered it
         text = line.strip()
-        if text:
+        if not text:
+            erase_typed_line()  # an empty Enter leaves no blank line
+            continue
+        if Commands.is_command(text):
+            commands.run(text)  # the typed command stays visible above its output
+        else:
+            erase_typed_line()  # it is printed again once the leader has numbered it
             await replication.submit(text)
     await election.stop()
     await transport.stop()
