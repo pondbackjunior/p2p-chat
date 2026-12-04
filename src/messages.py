@@ -9,9 +9,15 @@ it to ignore messages from outdated leaders (see node.py).
 """
 import json
 from dataclasses import asdict, dataclass
-from typing import Any
+from typing import Any, Protocol
 
 _REGISTRY: dict[str, type] = {}
+
+
+class Message(Protocol):
+    """What every message has in common. Node.dispatch() relies on these fields."""
+    sender_id: int
+    term: int
 
 
 def message(cls):
@@ -24,7 +30,7 @@ def encode(msg) -> bytes:
     return (json.dumps({"type": type(msg).__name__, **asdict(msg)}) + "\n").encode()
 
 
-def decode(raw: bytes | str):
+def decode(raw: bytes | str) -> Message:
     data = json.loads(raw)
     cls = _REGISTRY.get(data.pop("type", None))
     if cls is None:
@@ -51,6 +57,9 @@ class OrderedMessage:
     sender_id: int   # the node that wrote the message, not the leader
     text: str
     term: int        # term of the leader that sent this copy
+    # When the leader numbered the message (Unix time). Defaults to 0 so that
+    # history files saved before this field existed can still be loaded.
+    timestamp: float = 0.0
 
 
 # --- catch-up messages (replication.py) --- #
