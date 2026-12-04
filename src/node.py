@@ -2,9 +2,10 @@ import asyncio
 import inspect
 import logging
 from collections.abc import Awaitable, Callable
-from typing import Any, NamedTuple, Optional, TypeVar
+from typing import Any, NamedTuple, TypeVar
 
-from .messages import Coordinator, Election, Heartbeat, OrderedMessage, StaleTerm
+from .log_setup import notice
+from .messages import Coordinator, Election, Heartbeat, Message, OrderedMessage, StaleTerm
 
 log = logging.getLogger(__name__)
 
@@ -22,7 +23,7 @@ class Address(NamedTuple):
 
 class Node:
     def __init__(self, node_id: int, host: str, port: int,
-                 peers: Optional[dict[int, Address]] = None):
+                 peers: dict[int, Address] | None = None):
         # Identity
         self.node_id = node_id
         self.address = Address(host, port)
@@ -30,19 +31,19 @@ class Node:
 
         # Election state (used by election.py).
         # Change these with set_leader() and advance_term().
-        self.leader_id: Optional[int] = None
+        self.leader_id: int | None = None
         self.term: int = 0   # goes up each time a new leader takes over
 
         # Replication state (used by replication.py)
         self.next_seq: int = 0                 # leader only: next sequence number to assign
-        self.pending: dict[int, OrderedMessage] = {}  # seq -> message that arrived early (hold-back)
+        self.pending: dict[int, OrderedMessage] = {}  # seq -> early message (hold-back)
         self.log: list[OrderedMessage] = []           # delivered messages; log[i] has seq i
 
         # Wiring
         self._handlers: dict[type, Handler] = {}
         self._leader_listeners: list[LeaderListener] = []
         self._term_listeners: list[TermListener] = []
-        self._sender: Optional[Sender] = None  # set by transport.py via attach_sender()
+        self._sender: Sender | None = None  # set by transport.py via attach_sender()
 
     # --- convenience --- #
     @property
@@ -76,7 +77,7 @@ class Node:
         """Move to a higher term. The leader of the old term no longer counts."""
         if term <= self.term:
             return
-        log.info("term %s -> %s", self.term, term)
+        log.debug("term %s -> %s", self.term, term)   # the leader notice shows the term
         self.term = term
         self.set_leader(None)   # unknown until the new term's leader shows up
         for listener in self._term_listeners:
@@ -87,11 +88,17 @@ class Node:
         """Call listener(leader_id) whenever a new leader becomes known."""
         self._leader_listeners.append(listener)
 
-    def set_leader(self, leader_id: Optional[int]) -> None:
-        """Record the current leader (None = unknown) and notify listeners."""
+    def set_leader(self, leader_id: int | None) -> None:
+        """Record the current leader (None = unknown) and notify listeners.
+
+        This is the only place a new leader is announced in the terminal, so
+        each leader change shows up exactly once.
+        """
         changed = leader_id != self.leader_id
         self.leader_id = leader_id
         if changed and leader_id is not None:
+            you = " (you)" if leader_id == self.node_id else ""
+            notice(log, "node %s%s is now leader (term %s)", leader_id, you, self.term)
             for listener in self._leader_listeners:
                 listener(leader_id)
 
@@ -105,7 +112,7 @@ class Node:
         self._handlers[msg_type] = handler
         log.debug("registered handler for %s", msg_type.__name__)
 
-    async def dispatch(self, msg: object) -> None:
+    async def dispatch(self, msg: Message) -> None:
         """Check the message's term, then pass it to its handler."""
         if msg.term < self.term:
             log.info("ignoring %s from old term %s (current term %s)",

@@ -28,6 +28,7 @@ from dataclasses import replace
 from typing import Any
 
 from .history import HistoryStore
+from .log_setup import notice
 from .messages import (
     OrderedMessage,
     State,
@@ -37,16 +38,17 @@ from .messages import (
     SyncResponse,
 )
 from .node import Node
+from .terminal import message_label, print_chat
 
 log = logging.getLogger(__name__)
 
 
 class Replication:
     def __init__(self, node: Node,
-                state_timeout: float = 1.0,
-                sync_timeout: float = 2.0,
-                gap_retry: float = 2.0,
-                history: HistoryStore | None = None):
+                 state_timeout: float = 1.0,
+                 sync_timeout: float = 2.0,
+                 gap_retry: float = 2.0,
+                 history: HistoryStore | None = None):
         self.node = node
         self.history = history               # where delivered messages are saved
         self.state_timeout = state_timeout   # how long a new leader waits for State replies
@@ -92,7 +94,9 @@ class Replication:
         for m in saved:
             self._numbered.setdefault(m.msg_id, m)
             self._show(m)
-        log.info("restored %d message(s) from %s", len(saved), self.history.path)
+        if saved:
+            notice(log, "restored %d saved message(s)", len(saved))
+        log.debug("loaded %d message(s) from %s", len(saved), self.history.path)
 
     def _spawn(self, coro: Coroutine[Any, Any, None]) -> asyncio.Task[None]:
         """Run coro in the background, keeping a reference so it isn't lost."""
@@ -112,21 +116,39 @@ class Replication:
     async def _send_to_leader(self, msg: Submit) -> None:
         leader = self.node.leader_id
         if leader is None:
-            log.info("no leader yet, holding message %s", msg.msg_id)
+            log.info("no leader yet, your message will be sent once one is elected")
         elif leader == self.node.node_id:
             await self._sequence(msg)   # we are the leader: no network needed
         # The term may have moved on since the message was typed.
         elif not await self.node.send(leader, replace(msg, term=self.node.term)):
-            log.warning("could not reach leader %s, will resend %s later", leader, msg.msg_id)
+            log.warning("could not reach leader %s, your message will go to the next leader",
+                        leader)
 
     def _on_new_term(self) -> None:
-        """Discard held-back messages: the old leader's numbering may be reused.
+        """Forget what belonged to the old term.
 
-        If the new leader has them, we get them again when we sync with it.
+        Held-back messages are discarded, because the old leader's numbering
+        may be reused; if the new leader has them, we get them again when we
+        sync with it. A catch-up we started as leader of the old term is
+        abandoned, because that leadership is over.
         """
         for m in self.node.pending.values():
             self._numbered.pop(m.msg_id, None)
         self.node.pending.clear()
+        self._abandon_catch_up()
+
+    def _abandon_catch_up(self) -> None:
+        """Stop a running catch-up and release what it was holding back."""
+        task = self._catch_up_task
+        if task is None or task.done():
+            return
+        log.debug("abandoning catch-up: the term moved on")
+        self._catch_up_task = None   # so the cancelled task's cleanup does nothing
+        task.cancel()
+        # Submits held for that leadership are dropped: their senders resend
+        # them to the next leader, just as after a crash.
+        self._waiting.clear()
+        self._ready.set()            # this node can answer sync requests again
 
     def _on_new_leader(self, leader_id: int) -> None:
         """Catch up with the new leader and resend anything unconfirmed."""
@@ -150,20 +172,22 @@ class Replication:
     async def _on_submit(self, msg: Submit) -> None:
         if not self.node.is_leader:
             # The sender will resend when it learns who the leader is.
-            log.warning("got Submit %s but I am not the leader, ignoring", msg.msg_id)
+            log.warning("got a message from node %s but I am not the leader, ignoring",
+                        msg.sender_id)
             return
         await self._sequence(msg)
 
     async def _sequence(self, msg: Submit) -> None:
         """Leader only: number a message and send it to everyone."""
         if not self._ready.is_set():
-            log.info("still catching up, holding Submit %s", msg.msg_id)
+            log.info("still catching up, holding a message from node %s", msg.sender_id)
             self._waiting.append(msg)
             return
 
         existing = self._numbered.get(msg.msg_id)
         if existing is not None:
-            log.info("duplicate Submit %s, resending seq %s", msg.msg_id, existing.seq)
+            log.info("duplicate message from node %s, resending %s",
+                     msg.sender_id, message_label(existing.seq))
             if msg.sender_id != self.node.node_id:
                 await self.node.send(msg.sender_id,
                                      replace(existing, term=self.node.term))
@@ -172,8 +196,8 @@ class Replication:
         seq = self._next_free_seq()
         self.node.next_seq = seq + 1
         ordered = OrderedMessage(seq=seq, msg_id=msg.msg_id, sender_id=msg.sender_id,
-                                 text=msg.text, term=self.node.term)
-        log.info("assigned seq %s to %s from node %s", seq, msg.msg_id, msg.sender_id)
+                                 text=msg.text, term=self.node.term, timestamp=time.time())
+        log.info("assigned %s to a message from node %s", message_label(seq), msg.sender_id)
 
         self._accept(ordered)   # deliver locally first
         await asyncio.gather(*(self.node.send(pid, ordered) for pid in self.node.peers))
@@ -194,14 +218,14 @@ class Replication:
             best_id, best_last = await self._collect_states()
             own_last = len(self.node.log) - 1
             if best_last > own_last:
-                log.info("missing seq %s..%s, fetching from node %s",
-                         own_last + 1, best_last, best_id)
+                missing = _describe_range(own_last + 1, best_last)
+                log.info("missing %s, fetching from node %s", missing, best_id)
                 self._sync_in.clear()
                 request = SyncRequest(sender_id=self.node.node_id, term=self.node.term,
                                       from_seq=own_last + 1)
                 if await self.node.send(best_id, request):
                     await _wait(self._sync_in, self.sync_timeout)
-            log.info("caught up at seq %s, ready to number messages", len(self.node.log) - 1)
+            log.info("caught up, new messages start at %s", message_label(len(self.node.log)))
         finally:
             # A cancelled catch-up must not release submits held by its replacement.
             if asyncio.current_task() is self._catch_up_task:
@@ -246,16 +270,24 @@ class Replication:
     async def _answer_sync(self, msg: SyncRequest) -> None:
         await self._ready.wait()
         missing = self.node.log[msg.from_seq:]
-        log.info("sending %d message(s) from seq %s to node %s",
-                 len(missing), msg.from_seq, msg.sender_id)
+        if missing:
+            log.info("sending %d message(s) from %s to node %s",
+                     len(missing), message_label(msg.from_seq), msg.sender_id)
+        else:
+            log.debug("node %s already has every message", msg.sender_id)
         await self.node.send(msg.sender_id,
                              SyncResponse(sender_id=self.node.node_id, term=self.node.term,
                                           messages=missing))
 
     async def _on_sync_response(self, msg: SyncResponse) -> None:
-        log.info("received %d message(s) from node %s", len(msg.messages), msg.sender_id)
+        before = len(self.node.log)
         for m in msg.messages:
             self._accept(m)
+        fetched = len(self.node.log) - before
+        if fetched:
+            notice(log, "fetched %d missed message(s) from node %s", fetched, msg.sender_id)
+        else:
+            log.debug("sync from node %s brought nothing new", msg.sender_id)
         self._sync_in.set()
 
     def _ask_leader_for_missing(self, leader_id: int) -> None:
@@ -276,7 +308,7 @@ class Replication:
     def _accept(self, msg: OrderedMessage) -> None:
         """Store an ordered message and deliver everything now in order."""
         if msg.seq < len(self.node.log) or msg.seq in self.node.pending:
-            log.debug("ignoring seq %s, already have it", msg.seq)
+            log.debug("ignoring %s, already have it", message_label(msg.seq))
             return
         self._numbered.setdefault(msg.msg_id, msg)
         self.node.pending[msg.seq] = msg
@@ -299,7 +331,7 @@ class Replication:
         last_from, last_time = self._last_gap_request
         if last_from == len(self.node.log) and time.monotonic() - last_time < self.gap_retry:
             return
-        log.info("missing seq %s, asking leader %s", len(self.node.log), leader)
+        log.info("missing %s, asking leader %s", message_label(len(self.node.log)), leader)
         self._ask_leader_for_missing(leader)
 
     def _save(self, m: OrderedMessage) -> None:
@@ -309,25 +341,29 @@ class Replication:
         try:
             self.history.append(m)
         except OSError:
-            log.exception("could not save seq %s to %s", m.seq, self.history.path)
+            log.exception("could not save %s to %s", message_label(m.seq), self.history.path)
 
     def _deliver(self, m: OrderedMessage) -> None:
+        """A message has joined the log in order: confirm it and show it."""
         self._unconfirmed.pop(m.msg_id, None)
+        log.debug("delivered %s from node %s", message_label(m.seq), m.sender_id)
+        self._show(m)
+
+    def _show(self, m: OrderedMessage) -> None:
+        """Print a chat message, unless the same msg_id was already shown."""
         if m.msg_id in self._shown:
-            log.info("seq %s repeats message %s, not showing it again", m.seq, m.msg_id)
+            log.info("%s repeats an earlier message, not showing it again",
+                     message_label(m.seq))
             return
         self._shown.add(m.msg_id)
-        log.info("delivered seq %s from node %s", m.seq, m.sender_id)
-        print(f"[{m.seq}] node {m.sender_id}: {m.text}", flush=True)
+        print_chat(m, self.node.node_id)
 
-    def _show(self, m: OrderedMessage) -> bool:
-        """Print a message unless its msg_id was shown before. True if it was printed."""
-        if m.msg_id in self._shown:
-            log.info("seq %s repeats message %s, not showing it again", m.seq, m.msg_id)
-            return False
-        self._shown.add(m.msg_id)
-        print(f"[{m.seq}] node {m.sender_id}: {m.text}", flush=True)
-        return True
+
+def _describe_range(first: int, last: int) -> str:
+    """'message #9' or 'messages #9-#11', for log lines (numbers as shown on screen)."""
+    if first == last:
+        return f"message {message_label(first)}"
+    return f"messages {message_label(first)}-{message_label(last)}"
 
 
 async def _wait(event: asyncio.Event, timeout: float) -> bool:
@@ -335,5 +371,5 @@ async def _wait(event: asyncio.Event, timeout: float) -> bool:
     try:
         await asyncio.wait_for(event.wait(), timeout)
         return True
-    except TimeoutError:
+    except asyncio.TimeoutError:   # not the built-in one: they differ before Python 3.11
         return False

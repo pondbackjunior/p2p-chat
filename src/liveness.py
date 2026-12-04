@@ -35,7 +35,7 @@ class Liveness:
         self._last_reply[peer_id] = time.monotonic()
         if peer_id in self.failed:
             self.failed.remove(peer_id)
-            log.info("node %s is back", peer_id)
+            log.info("node %s is replying to heartbeats again", peer_id)
 
     def check(self) -> None:
         """Mark (and log once) every node that has been silent for too long."""

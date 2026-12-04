@@ -56,10 +56,10 @@ class Election:
         self._last_heartbeat = time.monotonic()
         self._answer_seen = asyncio.Event()
         self._coordinator_seen = asyncio.Event()
-        self._election_task: asyncio.Task | None = None
-        self._tasks: list[asyncio.Task] = []
+        self._election_task: asyncio.Task[None] | None = None
+        self._tasks: list[asyncio.Task[None]] = []
 
-    # --- wiring ----------------------------------------------------------
+    # --- wiring --- #
     def register(self) -> None:
         """Register message handlers on the node. Call before transport.start()."""
         self.node.register_handler(Heartbeat, self._on_heartbeat)
@@ -101,8 +101,11 @@ class Election:
                 continue
             silent_for = time.monotonic() - self._last_heartbeat
             if silent_for > self.leader_timeout:
-                log.warning("suspect leader %s (silent for %.1fs)",
-                            self.node.leader_id, silent_for)
+                if self.node.leader_id is None:
+                    log.warning("no leader detected for %.1fs", silent_for)
+                else:
+                    log.warning("suspect leader %s (silent for %.1fs)",
+                                self.node.leader_id, silent_for)
                 self.node.set_leader(None)
                 self._begin_election()
 
@@ -114,13 +117,12 @@ class Election:
                              HeartbeatReply(sender_id=me, term=self.node.term))
         if msg.sender_id < me:
             # A lower node thinks it leads, but I outrank it.
-            log.info("heartbeat from lower node %s, starting election", msg.sender_id)
-            self._begin_election()
+            self._challenge(msg.sender_id, "heartbeat")
             return
         if self._outranked_by_current_leader(msg.sender_id):
             return
         if self.node.leader_id != msg.sender_id:
-            log.info("accepting node %s as leader (via heartbeat)", msg.sender_id)
+            log.debug("accepting node %s as leader (via heartbeat)", msg.sender_id)
             self.node.set_leader(msg.sender_id)
         self._last_heartbeat = time.monotonic()
 
@@ -153,16 +155,26 @@ class Election:
     async def _on_coordinator(self, msg: Coordinator) -> None:
         if msg.sender_id < self.node.node_id:
             # Bully: a lower node must not win while I am alive.
-            log.info("coordinator claim from lower node %s, starting election",
-                     msg.sender_id)
-            self._begin_election()
+            self._challenge(msg.sender_id, "coordinator claim")
             return
         if self._outranked_by_current_leader(msg.sender_id):
             return
-        log.info("node %s is the new leader (term %s)", msg.sender_id, msg.term)
+        log.debug("coordinator from node %s (term %s)", msg.sender_id, msg.term)
         self.node.set_leader(msg.sender_id)
         self._last_heartbeat = time.monotonic()
         self._coordinator_seen.set()
+
+    def _challenge(self, lower_id: int, what: str) -> None:
+        """A lower node claims to lead: run an election to take over.
+
+        Logged at INFO only when it starts one, so repeated heartbeats during
+        a running election don't flood the terminal.
+        """
+        if self._electing:
+            log.debug("%s from lower-ID node %s, election already running", what, lower_id)
+            return
+        log.info("%s from lower-ID node %s", what, lower_id)
+        self._begin_election()
 
     def _outranked_by_current_leader(self, claimant_id: int) -> bool:
         """True if we already follow a higher node than claimant_id in this term."""
@@ -188,7 +200,8 @@ class Election:
         while True:
             term = self.node.term
             higher = self.node.higher_ids()
-            log.info("starting election (higher nodes: %s)", higher)
+            log.info("starting election (contacting higher-ID nodes: %s)",
+                     ", ".join(map(str, higher)) or "none")
             self._answer_seen.clear()
             self._coordinator_seen.clear()
 
@@ -215,13 +228,14 @@ class Election:
         self.node.advance_term(self.node.term + 1)
         self.liveness.reset()
         self.node.set_leader(self.node.node_id)
-        log.info("became leader (term %s)", self.node.term)
         await self._send_all(Coordinator(sender_id=self.node.node_id,
                                          term=self.node.term))
 
     # --- helpers --- #
     @staticmethod
     async def _wait(event: asyncio.Event, timeout: float) -> bool:
+        # asyncio.TimeoutError, not the built-in TimeoutError: they are only the
+        # same class from Python 3.11, and the VMs run 3.10.
         try:
             await asyncio.wait_for(event.wait(), timeout)
             return True
