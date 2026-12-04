@@ -1,10 +1,11 @@
 """Terminal output: colors and the chat line format.
 
-The terminal shows three kinds of lines, styled so they are easy to tell apart:
+The terminal shows four kinds of lines, styled so they are easy to tell apart:
 
-    12:05:21  node 2 (you): still here?  #4                    chat message
+    12:05:21  #4    node 2 (you): still here?                  chat message
     12:05:15  -- node 2 (you) is now leader (term 2) --        notice (log_setup.py)
     12:05:13  election    starting election (...)              log line (log_setup.py)
+    12:05:30  leader: node 3 (term 2)                          command output (commands.py)
 
 Every line starts with the time and two spaces, so the columns line up.
 Colors are used only when the output is a terminal and NO_COLOR is not set,
@@ -21,6 +22,7 @@ from .messages import OrderedMessage
 TIME_FORMAT = "%H:%M:%S"
 GAP = "  "               # between the time and the rest of the line
 MODULE_WIDTH = 11        # width of the module column in log lines ("replication")
+NUMBER_WIDTH = 4         # width of the message number column in chat lines ("#999")
 
 # --- ANSI styles (standard colors, so they follow the terminal's theme) --- #
 RESET = "\033[0m"
@@ -67,17 +69,23 @@ def format_time(timestamp: float) -> str:
 
 
 def format_chat_line(m: OrderedMessage, own_id: int, color: bool) -> str:
-    """One chat line, e.g. '12:05:21  node 2 (you): still here?  #4'."""
+    """One chat line, e.g. '12:05:21  #4    node 2 (you): still here?'."""
     name = colorize(f"node {m.sender_id}", BOLD, color)
     if m.sender_id == own_id:
         name += " " + colorize("(you)", GRAY, color)
     return (colorize(format_time(m.timestamp), GRAY, color) + GAP
-            + f"{message_label(m.seq):<4}" + GAP
+            + f"{message_label(m.seq):<{NUMBER_WIDTH}}" + GAP
             + f"{name}: {_printable(m.text)}")
 
 
 def print_chat(m: OrderedMessage, own_id: int) -> None:
     print(format_chat_line(m, own_id, supports_color(sys.stdout)), flush=True)
+
+
+def print_info(text: str) -> None:
+    """Print a line of command output, with the current time like other lines."""
+    now = datetime.now().strftime(TIME_FORMAT)
+    print(colorize(now, GRAY, supports_color(sys.stdout)) + GAP + text, flush=True)
 
 
 def erase_typed_line() -> None:

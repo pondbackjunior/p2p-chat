@@ -98,6 +98,10 @@ class Transport:
             self._ever_connected.add(pid)
         self._reported_down.discard(pid)
 
+    def connected_peers(self) -> set[int]:
+        """Peers this node currently has an open connection to."""
+        return set(self._writers)
+
     # --- sending --- #
     async def send(self, peer_id: int, msg: object) -> bool:
         """Send msg to one peer. Returns False if it could not be sent."""
